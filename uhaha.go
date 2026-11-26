@@ -2321,11 +2321,20 @@ func (m *machine) Uint64() uint64 {
 
 const hexchars = "0123456789abcdef"
 
-func (m *machine) UUID() string {
+// uuidString formats the first 36 bytes of raw as a canonical UUID string.
+// The version nibble is always '4'.
+//
+// When v4 is true the variant nibble is also constrained to 8, 9, a, or b,
+// using the low two bits of the 19th raw byte OR'd with 8, making the result
+// a valid RFC 4122 version 4 UUID. Valid v4 output differs from the legacy
+// UUID output in at most that one character (position 19).
+func uuidString(raw []byte, v4 bool) string {
 	var buf [36]byte
-	m.Read(buf[:])
 	for i := 0; i < len(buf); i++ {
-		buf[i] = hexchars[buf[i]&15]
+		buf[i] = hexchars[raw[i]&15]
+	}
+	if v4 {
+		buf[19] = hexchars[(raw[19]&0x3)|0x8]
 	}
 	buf[8] = '-'
 	buf[13] = '-'
@@ -2333,6 +2342,38 @@ func (m *machine) UUID() string {
 	buf[18] = '-'
 	buf[23] = '-'
 	return string(buf[:])
+}
+
+// UUID returns a UUID-shaped string. It consumes the generator with a single
+// 36-byte Read. The variant nibble is not constrained, so the result is not
+// necessarily a valid RFC 4122 UUID; its output is kept byte-for-byte stable
+// because it is part of the replicated random sequence. Use UUIDv4 when a
+// well-formed version 4 UUID is required.
+func (m *machine) UUID() string {
+	var raw [36]byte
+	m.Read(raw[:])
+	return uuidString(raw[:], false)
+}
+
+// UUIDv4 generates an RFC 4122 version 4 UUID from r. It consumes random
+// data exactly like (*machine).UUID, with a single 36-byte Read, so a write
+// command that calls UUIDv4 advances the machine seed identically to one that
+// calls UUID. Its output differs from UUID in at most the variant character
+// (position 19).
+//
+// UUIDv4 is a package-level function rather than a method on the Rand
+// interface so that existing implementations of Rand, including ones written
+// outside this module, continue to compile unchanged. Users of test Rand
+// implementations can pass them directly.
+//
+// UUIDv4 returns an empty string when r is nil.
+func UUIDv4(r Rand) string {
+	if r == nil {
+		return ""
+	}
+	var raw [36]byte
+	r.Read(raw[:])
+	return uuidString(raw[:], true)
 }
 
 func genNodeID() string {
@@ -2371,7 +2412,18 @@ func (m *machine) Float64() float64 {
 	return float64(m.Uint32()) / 4294967296.0
 }
 
+// Read fills p with deterministic random bytes and returns the number of
+// bytes written, which is always len(p) with a nil error.
+//
+// The seed advance rule is part of the replicated state machine: replays on
+// followers, after restart, and after a snapshot restore must advance the seed
+// exactly as older versions did. Do not change the number of rincr calls. In
+// order: advance once up front, then advance once per full 4-byte block, then
+// advance once more for a non-empty tail and use the leading bytes of that
+// full word. A zero-length Read still advances once. The seed is written back
+// only when no readers are active.
 func (m *machine) Read(p []byte) (n int, err error) {
+	n = len(p)
 	seed := rincr(m.seed)
 	for len(p) >= 4 {
 		seed = rincr(seed)
@@ -2382,17 +2434,20 @@ func (m *machine) Read(p []byte) (n int, err error) {
 		var last [4]byte
 		seed = rincr(seed)
 		binary.LittleEndian.PutUint32(last[:], rgen(seed))
-		for i := 0; i < len(p); i++ {
-			p[i] = last[i]
-		}
+		copy(p, last[:len(p)])
 	}
 	if atomic.LoadInt32(&m.readers) == 0 {
 		m.seed = seed
 	}
-	return len(p), nil
+	return n, nil
 }
 
-// Rand is a random number interface used by Machine
+// Rand is a random number interface used by Machine.
+//
+// Implementations must reproduce the same sequence of random bytes for the
+// same seed and must advance state by exactly one 36-byte Read for each
+// UUID or UUIDv4 call. UUID is retained with its historical output; use the
+// package-level UUIDv4(r Rand) function for a well-formed version 4 UUID.
 type Rand interface {
 	Int() int
 	Uint64() uint64
